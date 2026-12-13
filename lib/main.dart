@@ -1,24 +1,45 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
 import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:ffi/ffi.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:win32/win32.dart';
 import 'package:win32_registry/win32_registry.dart';
+import 'package:web_socket_channel/io.dart';
+
+import 'package:win32/win32.dart';
 
 Directory folder = Directory.current;
 List immaz = [];
+var style = "";
+late Map text;
+bool download = false;
+String number = "0";
+String site = "https://www.walltaker.com";
+
 Future<void> main() async {
   SharedPreferences prefs = await SharedPreferences.getInstance();
+
+  //number
+  number = prefs.getString("number") ?? "0";
   if (!prefs.containsKey("number")) {
-    prefs.setString("number", "0");
+    prefs.setString("number", number);
+  }
+
+  //site
+  site = prefs.getString("site") ?? "https://www.walltaker.com";
+  if (!prefs.containsKey("site")) {
+    prefs.setString("site", site);
+  }
+
+  //download
+  download = prefs.getBool("download") ?? false;
+  if (!prefs.containsKey("download")) {
+    prefs.setBool("download", download);
   }
 
   if (folder.listSync().isNotEmpty) {
@@ -33,11 +54,11 @@ Future<void> main() async {
     }
   }
 
-  if (!Directory("${folder.path}\\WTChecker\\").existsSync()) {
-    Directory("${folder.path}\\WTChecker\\").createSync(recursive: true);
+  if (!Directory("${folder.path}\\WTCheckerTemp\\").existsSync()) {
+    Directory("${folder.path}\\WTCheckerTemp\\").createSync(recursive: true);
   } else {
-    Directory("${folder.path}\\WTChecker\\").deleteSync(recursive: true);
-    Directory("${folder.path}\\WTChecker\\").createSync(recursive: true);
+    Directory("${folder.path}\\WTCheckerTemp\\").deleteSync(recursive: true);
+    Directory("${folder.path}\\WTCheckerTemp\\").createSync(recursive: true);
   }
   runApp(const MyApp());
 }
@@ -51,7 +72,9 @@ class MyApp extends StatelessWidget {
       title: 'WTChecker',
       theme: ThemeData(
         colorScheme: const ColorScheme.dark(
-            background: Color.fromARGB(255, 36, 36, 36), primary: Colors.red),
+          surface: Color.fromARGB(255, 36, 36, 36),
+          primary: Colors.red,
+        ),
         useMaterial3: true,
       ),
       home: const MyHomePage(title: 'WTChecker'),
@@ -72,61 +95,55 @@ class _MyHomePageState extends State<MyHomePage> {
   String postUrl = '';
   bool online = false;
   String thumb = '';
-  String lastUrl = '';
   String tempImage = '';
-  String number = "0";
 
   var header = {'User-Agent': 'Walltaker-Checker/'};
   bool setter = true;
   bool isNsfw = true;
   String status = '';
-  String setBy = 'Cat';
+  String setBy = 'nobody';
   bool colorsIconsA = false;
   Map data = {};
   bool setNumber = false;
   TextEditingController numberController = TextEditingController();
+  TextEditingController siteController = TextEditingController();
 
-  Icon sfw = const Icon(
-    Icons.child_friendly,
-    color: Colors.red,
-  );
+  IOWebSocketChannel? _channel;
+  StreamSubscription? _subscription;
+
+  Icon sfw = const Icon(Icons.child_friendly, color: Colors.red);
 
   void wallpape(String path) {
-    final hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(hr)) {
-      throw WindowsException(hr);
-    }
+    final pathPtr = path.toNativeUtf16();
 
-    final wallpaper = DesktopWallpaper.createInstance();
-    final wallpaperPath = path;
-
-    wallpaper.setWallpaper(nullptr, wallpaperPath.toNativeUtf16());
+    SystemParametersInfo(
+      SPI_SETDESKWALLPAPER,
+      0,
+      pathPtr,
+      SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+    );
   }
 
   void sfwF() {
     if (isNsfw == false) {
-      sfw = const Icon(
-        Icons.child_friendly,
-        color: Colors.red,
-      );
-      setState(() {});
-      isNsfw = true;
+      sfw = const Icon(Icons.child_friendly, color: Colors.red);
+      setState(() {
+        isNsfw = true;
+      });
     } else {
-      sfw = const Icon(
-        Icons.image,
-        color: Colors.green,
-      );
-      setState(() {});
-      isNsfw = false;
+      sfw = const Icon(Icons.image, color: Colors.green);
+      setState(() {
+        isNsfw = false;
+      });
     }
   }
 
   void panicF() {
+    checkerStopSocket();
     setState(() {
       status = "Panic";
       setter = false;
       postUrl = "";
-      lastUrl = "";
     });
 
     if (immaz.isNotEmpty) {
@@ -141,16 +158,19 @@ class _MyHomePageState extends State<MyHomePage> {
 
   void stopF() {
     if (setter) {
+      checkerStopSocket();
+
       setState(() {
-        status = "stopped";
+        status = "stopped checking";
         setter = false;
       });
     } else {
       setState(() {
+        checkerStartSocket(number);
+
         status = "restart";
         setter = true;
         postUrl = "";
-        lastUrl = "";
       });
     }
 
@@ -170,19 +190,19 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   void myLink() {
-    launchUrl(Uri.parse("https://walltaker.joi.how/links"));
+    launchUrl(Uri.parse("$site/links"));
   }
 
   void webSetter() {
     if (setBy != "null" && setBy != "" && setBy != "Anonimous") {
-      launchUrl(Uri.parse("https://walltaker.joi.how/users/$setBy"));
+      launchUrl(Uri.parse("$site/users/$setBy"));
     }
   }
 
   String? getWallpaperStyle() {
-    var da = Registry.openPath(RegistryHive.currentUser,
-            path: "Control Panel\\Desktop")
-        .getValueAsString('WallpaperStyle');
+    var da = CURRENT_USER
+        .open("Control Panel\\Desktop")
+        .getString('WallpaperStyle');
     return da;
   }
 
@@ -207,45 +227,65 @@ class _MyHomePageState extends State<MyHomePage> {
   Widget imagge() {
     if (!setNumber) {
       if (postUrl == '' && number != "0") {
-        return Expanded(child: Image.asset("image/cat.png"));
-      } else if (isNsfw && number != "0") {
-        return Expanded(
-            child: Image.network(
-          thumb,
-        ));
+        return const Expanded(
+          child: ColoredBox(color: Color.fromARGB(255, 36, 36, 36)),
+        );
+      } else if (isNsfw && number != "0" && File(tempImage).existsSync()) {
+        return Expanded(child: Image.file(File(tempImage)));
       } else {
         return const Expanded(
-            child: ColoredBox(
-          color: Color.fromARGB(255, 36, 36, 36),
-        ));
+          child: ColoredBox(color: Color.fromARGB(255, 36, 36, 36)),
+        );
       }
+    } else {
+      return settingsWidget();
     }
-    return numberSetter();
   }
 
-  Widget numberSetter() {
+  Widget settingsWidget() {
     return Column(
       children: [
         TextField(
-            controller: numberController,
-            keyboardType: TextInputType.number,
-            inputFormatters: <TextInputFormatter>[
-              FilteringTextInputFormatter.digitsOnly
-            ],
-            decoration: const InputDecoration(
-                labelText: "Insert your link number",
-                icon: Icon(Icons.desktop_windows))),
-        const Text(""),
+          controller: siteController,
+          decoration: const InputDecoration(
+            labelText: "Insert the wt instance",
+            icon: Icon(Icons.desktop_windows),
+          ),
+        ),
+        TextField(
+          controller: numberController,
+          keyboardType: TextInputType.number,
+          inputFormatters: <TextInputFormatter>[
+            FilteringTextInputFormatter.digitsOnly,
+          ],
+          decoration: const InputDecoration(
+            labelText: "Insert your link number",
+            icon: Icon(Icons.desktop_windows),
+          ),
+        ),
+        SwitchListTile(
+          title: const Text("Download images"),
+          secondary: const Icon(Icons.download),
+          value: download,
+          onChanged: (bool newValue) {
+            setState(() {
+              download = newValue;
+            });
+          },
+        ),
         ElevatedButton(
           child: const Text('Save'),
           onPressed: () {
             setNumber = false;
             if (numberController.text.isNotEmpty) {
               number = numberController.text;
-              saveN();
             }
+            if (siteController.text.isNotEmpty) {
+              number = numberController.text;
+            }
+            saveN();
           },
-        )
+        ),
       ],
     );
   }
@@ -253,19 +293,21 @@ class _MyHomePageState extends State<MyHomePage> {
   Future<void> saveN() async {
     SharedPreferences prefs = await SharedPreferences.getInstance();
     prefs.setString("number", numberController.text);
+    prefs.setString("site", siteController.text);
+    prefs.setBool("download", download);
+
     setState(() {
-      setBy = "Cat";
       status = "Starting";
     });
+    checkerStopSocket();
+    checkerStartSocket(number);
   }
 
   void cropF() {
-    final hkcu = Registry.currentUser;
+    final hkcu = CURRENT_USER;
     const subkeyName = 'Control Panel\\Desktop';
-    final subkey = hkcu.createKey(subkeyName);
-    const regSz =
-        RegistryValue('WallpaperStyle', RegistryValueType.string, "6");
-    subkey.createValue(regSz);
+    final subkey = hkcu.create(subkeyName);
+    subkey.setValue('WallpaperStyle', RegistryValue.string("6"));
     status = "Setting Crop";
     wallpape(tempImage);
     colorsIconsA = true;
@@ -273,12 +315,10 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   void fitF() {
-    final hkcu = Registry.currentUser;
+    final hkcu = CURRENT_USER;
     const subkeyName = 'Control Panel\\Desktop';
-    final subkey = hkcu.createKey(subkeyName);
-    const regSz =
-        RegistryValue('WallpaperStyle', RegistryValueType.string, "10");
-    subkey.createValue(regSz);
+    final subkey = hkcu.create(subkeyName);
+    subkey.setValue('WallpaperStyle', RegistryValue.string("10"));
     wallpape(tempImage);
     status = "Setting Fit";
     colorsIconsA = false;
@@ -290,19 +330,13 @@ class _MyHomePageState extends State<MyHomePage> {
       return Row(
         children: [
           IconButton(
-            icon: const Icon(
-              Icons.crop,
-              color: Colors.red,
-            ),
+            icon: const Icon(Icons.crop, color: Colors.red),
             onPressed: () {
               cropF();
             },
           ),
           IconButton(
-            icon: const Icon(
-              Icons.fit_screen,
-              color: Colors.green,
-            ),
+            icon: const Icon(Icons.fit_screen, color: Colors.green),
             onPressed: () {
               fitF();
             },
@@ -310,142 +344,26 @@ class _MyHomePageState extends State<MyHomePage> {
         ],
       );
     } else {
-      return Row(children: [
-        IconButton(
-          icon: const Icon(
-            Icons.crop,
-            color: Colors.green,
+      return Row(
+        children: [
+          IconButton(
+            icon: const Icon(Icons.crop, color: Colors.green),
+            onPressed: () {
+              cropF();
+            },
           ),
-          onPressed: () {
-            cropF();
-          },
-        ),
-        IconButton(
-          icon: const Icon(
-            Icons.fit_screen,
-            color: Colors.red,
+          IconButton(
+            icon: const Icon(Icons.fit_screen, color: Colors.red),
+            onPressed: () {
+              fitF();
+            },
           ),
-          onPressed: () {
-            fitF();
-          },
-        )
-      ]);
+        ],
+      );
     }
   }
 
-  /*Future<void> socket() async {
-       const linkId = 658;
-    const url = 'wss://walltaker.joi.how/cable';
-
-    final channel = WebSocketChannel.connect(Uri.parse(url));
-
-    final subscribeMessage = jsonEncode({
-      "command": "subscribe",
-      "identifier": jsonEncode({"channel": "LinkChannel", "id": linkId})
-    });
-
-    channel.sink.add(subscribeMessage);
-
-    channel.stream.listen((message) {
-      print('Received: $message');
-
-      // Handle the incoming messages here
-      final data = jsonDecode(message);
-      if (data['type'] == 'confirm_subscription') {
-        print('Subscription confirmed');
-
-        final announce = jsonEncode({
-          "command": "message",
-          "identifier": jsonEncode({"channel": "LinkChannel", "id": linkId}),
-          "data": jsonEncode({
-            "id": linkId,
-            "action": "announce_client",
-            "client": "Walltaker-Changer/"
-          })
-        });
-        channel.sink.add(announce);
-        /*final checker = {
-          "command": "message",
-          "identifier": jsonEncode({"channel": "LinkChannel", "id": linkId}),
-          "data": jsonEncode({"id": linkId, "action": "check"})
-        };
-        channel.sink.add(checker);*/
-      } else if (data['message'] != null && data['type'] != "ping") {
-        print(data['message']["post_url"]);
-        print('Message data: ${data['message']}');
-      }
-    }, onDone: () {
-      print('Connection closed');
-    }, onError: (error) {
-      print('Error: $error');
-    });
-
-    // actionCable.disconnect();
-  }*/
-
-  Future<void> checker() async {
-    if (number != "0") {
-      try {
-        var response = await get(
-            Uri.parse('https://walltaker.joi.how/api/links/$number.json'),
-            headers: header);
-        data = jsonDecode(response.body.toString());
-        // ignore: empty_catches
-      } catch (e) {}
-      if (data['post_url'] != "") {
-        postUrl = data['post_url'];
-        thumb = data['post_thumbnail_url'];
-        if (data['set_by'] != null) {
-          setBy = data['set_by'];
-        } else {
-          setBy = "Anonimous";
-        }
-        setState(() {
-          if (setter) {
-            status = "Checking";
-          } else {
-            status = "Stopped";
-          }
-        });
-      }
-
-      if (postUrl != lastUrl && setter) {
-        var style = getWallpaperStyle();
-        if (style == "10") {
-          colorsIconsA = false;
-        } else if (style == "6") {
-          colorsIconsA = true;
-        }
-
-        tempImage = "${folder.path}\\WTChecker\\${postUrl.split("/").last}";
-
-        //download
-        final task = DownloadTask(
-            url: postUrl,
-            filename: postUrl.split("/").last,
-            directory: "${folder.path}\\WTChecker");
-        await FileDownloader().download(task);
-        wallpape(tempImage);
-
-        lastUrl = postUrl;
-        setState(() {
-          if (setter) {
-            status = "Checking";
-          } else {
-            status = "Stopped";
-          }
-        });
-      }
-    } else {
-      setState(() {
-        setNumber = true;
-        setBy = "nobody";
-        status = "link number can't be 0";
-      });
-    }
-  }
-
-  void numberSet() {
+  void settings() {
     setNumber = true;
     setState(() {});
   }
@@ -457,96 +375,179 @@ class _MyHomePageState extends State<MyHomePage> {
     });
   }
 
+  void checkerStartSocket(String number) async {
+    var url = "www.walltaker.com";
+
+    final channel = IOWebSocketChannel.connect(
+      Uri.parse('wss://$url/cable'),
+      headers: {"User-Agent": "Walltaker-Checker/"},
+    );
+
+    await channel.ready;
+
+    final String id = jsonEncode({'channel': 'LinkChannel', 'id': number});
+
+    channel.sink.add(jsonEncode({'command': 'subscribe', 'identifier': id}));
+
+    _subscription = channel.stream.listen(
+      (message) async {
+        setState(() {
+          print(message);
+          status = "checking";
+        });
+        //print(message);
+        final Map<String, dynamic> data = jsonDecode(message);
+
+        if (data.containsKey('message') && !data.containsKey('type')) {
+          postUrl = data["message"]["post_url"];
+          setBy = data["message"]["set_by"];
+          text = data;
+
+          //download
+          final task = DownloadTask(
+            url: postUrl,
+            filename: postUrl.split("/").last,
+            baseDirectory: BaseDirectory.root,
+            directory: "${folder.path}\\WTCheckerTemp",
+          );
+          await FileDownloader().download(task).whenComplete(() {
+            tempImage =
+                "${folder.path}\\WTCheckerTemp\\${postUrl.split("/").last}";
+
+            if (style == "6") {
+              cropF();
+            } else {
+              fitF();
+            }
+          });
+          setState(() {
+            setter = true;
+          });
+          if (download) {
+            if (!Directory("${folder.path}\\WTChecker\\").existsSync()) {
+              Directory(
+                "${folder.path}\\WTChecker\\",
+              ).createSync(recursive: true);
+            }
+
+            final task = DownloadTask(
+              url: postUrl,
+              filename: postUrl.split("/").last,
+              baseDirectory: BaseDirectory.root,
+              directory: "${folder.path}\\WTChecker",
+            );
+            await FileDownloader().download(task);
+          }
+        }
+      },
+      onError: (error) {
+        exit(-1);
+      },
+    );
+  }
+
+  void checkerStopSocket() async {
+    await _subscription?.cancel();
+    _subscription = null;
+    await _channel?.sink.close();
+    _channel = null;
+  }
+
   @override
   void initState() {
     super.initState();
+
     loadSavedValue().then((value) {
-      var style = getWallpaperStyle();
+      siteController.text = site;
+      numberController.text = number;
+      style = getWallpaperStyle() ?? '6';
       if (style == "10") {
         colorsIconsA = false;
       } else if (style == "6") {
         colorsIconsA = true;
       }
-      checker();
-      Timer.periodic(const Duration(seconds: 10), (timer) {
-        checker();
-      });
+      setState(() {});
+
+      checkerStartSocket(number);
     });
-//socket();
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-        body: Center(
-            child: Column(
-      mainAxisAlignment: MainAxisAlignment.end,
-      children: [
-        const Text(""),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.end,
           children: [
-            TextButton(
-                onPressed: () {
-                  myLink();
-                },
-                onLongPress: () {
-                  numberSet();
-                },
-                child: const Row(
-                  children: [
-                    Icon(Icons.dataset_linked),
-                    Text(" My links"),
-                  ],
-                )),
-            fitCrop(),
-          ],
-        ),
-        imagge(),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            TextButton(
-              onPressed: () {
-                webSetter();
-              },
-              child: Text("Set by $setBy"),
-            ),
-            IconButton(
-              icon: const Icon(
-                Icons.wallpaper,
-                color: Colors.blue,
-              ),
-              onPressed: () {
-                webImage();
-              },
-            )
-          ],
-        ),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            stoppe(),
-            FilledButton(
-              onPressed: () {
-                panicF();
-              },
-              child: const Text("Panic"),
-            ),
+            const Text(""),
             Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 IconButton(
+                  icon: const Icon(
+                    Icons.settings,
+                    color: Color.fromARGB(255, 68, 68, 68),
+                  ),
                   onPressed: () {
-                    sfwF();
+                    settings();
+                    ();
                   },
-                  icon: sfw,
-                )
+                ),
+                TextButton(
+                  onPressed: () {
+                    myLink();
+                  },
+                  child: const Row(
+                    children: [Icon(Icons.dataset_linked), Text(" My links")],
+                  ),
+                ),
+                fitCrop(),
               ],
-            )
+            ),
+            imagge(),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                TextButton(
+                  onPressed: () {
+                    webSetter();
+                  },
+                  child: Text("Set by $setBy"),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.wallpaper, color: Colors.blue),
+                  onPressed: () {
+                    webImage();
+                  },
+                ),
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                stoppe(),
+                FilledButton(
+                  onPressed: () {
+                    panicF();
+                  },
+                  child: const Text("Panic"),
+                ),
+                Row(
+                  children: [
+                    IconButton(
+                      onPressed: () {
+                        sfwF();
+                      },
+                      icon: sfw,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            Text(status),
           ],
         ),
-        Text(status),
-      ],
-    )));
+      ),
+    );
   }
 }
